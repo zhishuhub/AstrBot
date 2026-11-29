@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import random
 import re
 from functools import lru_cache
@@ -103,6 +104,10 @@ class NetworkRenderStrategy(RenderStrategy):
         self.template_manager = TemplateManager()
 
     async def initialize(self) -> None:
+        # ShuXin: text-to-image rendering is never used by the managed app, so do
+        # not ask the official endpoint list service on every start.
+        if os.environ.get("ZHISHU_MANAGED_AI") == "1":
+            return
         if self.BASE_RENDER_URL == ASTRBOT_T2I_DEFAULT_ENDPOINT:
             asyncio.create_task(self.get_official_endpoints())
 

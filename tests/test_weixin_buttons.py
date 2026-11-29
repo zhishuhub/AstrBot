@@ -74,6 +74,8 @@ async def test_weixin_official_account_buttons_fall_back_to_text(monkeypatch):
 async def test_weixin_oc_buttons_fall_back_to_text(monkeypatch):
     adapter = object.__new__(WeixinOCAdapter)
     adapter.metadata = PlatformMetadata("weixin_oc", "Weixin OC", "weixin-test")
+    adapter._send_successes = {}
+    adapter._last_send_failure = {}
     adapter._send_to_session = AsyncMock(return_value=True)
     monkeypatch.setattr(Platform, "send_by_session", AsyncMock())
     session = MessageSession(

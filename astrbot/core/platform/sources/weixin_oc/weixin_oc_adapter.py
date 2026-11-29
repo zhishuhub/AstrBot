@@ -104,6 +104,25 @@ class WeixinOCReplyMeta:
     reply_to: dict[str, Any] = field(default_factory=lambda: {"matched": False})
 
 
+class WeixinOCSendRejected(RuntimeError):
+    """ShuXin: raised when no segment of a send reached WeChat.
+
+    Callers that track delivery (the companion plugin) read ``delivery_not_sent``
+    and ``failure_code`` to record a definite "not sent" instead of "unknown".
+    It stays a RuntimeError so existing callers behave as before.
+
+    Args:
+        message: Human readable error message.
+        failure_code: Short machine readable reason, e.g. ``weixin_reply_window_exhausted``.
+    """
+
+    delivery_not_sent = True
+
+    def __init__(self, message: str, failure_code: str) -> None:
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
 @register_platform_adapter(
     "weixin_oc",
     "个人微信",
@@ -175,6 +194,19 @@ class WeixinOCAdapter(Platform):
         self._context_tokens: dict[str, str] = {}
         self._context_tokens_dirty = False
         self._context_tokens_revision = 0
+        # ShuXin: WeChat accepts only about 10 bot messages after each user message
+        # (the 11th fails with ret=-2 "prepare failed"). Count sends per user since
+        # their last message so we stop before WeChat refuses, and so callers can
+        # tell a definite refusal from an unknown outcome.
+        self._max_sends_per_inbound = self._get_int_config(
+            "weixin_oc_max_sends_per_inbound",
+            10,
+            1,
+        )
+        self._sends_since_inbound: dict[str, int] = {}
+        self._send_counts_dirty = False
+        self._send_successes: dict[str, int] = {}
+        self._last_send_failure: dict[str, str] = {}
         self._typing_states: dict[str, TypingSessionState] = {}
         self._last_inbound_error = ""
         self._recent_message_cache_size = self._get_int_config(
@@ -567,6 +599,15 @@ class WeixinOCAdapter(Platform):
         raw_context_tokens = self.config.get("weixin_oc_context_tokens", {})
         if isinstance(raw_context_tokens, dict):
             self._context_tokens = self._normalize_context_tokens(raw_context_tokens)
+        # ShuXin: keep the per-user send counts across restarts, otherwise a
+        # restart would forget that WeChat has already used up the allowance.
+        raw_send_counts = self.config.get("weixin_oc_send_counts", {})
+        if isinstance(raw_send_counts, dict):
+            for user_id, count in raw_send_counts.items():
+                try:
+                    self._sends_since_inbound[str(user_id)] = max(0, int(count))
+                except (TypeError, ValueError):
+                    continue
 
     def _normalize_context_tokens(
         self, raw_context_tokens: Mapping[object, object]
@@ -583,11 +624,18 @@ class WeixinOCAdapter(Platform):
     async def _save_account_state(self) -> None:
         normalized_context_tokens = self._normalize_context_tokens(self._context_tokens)
         context_tokens_revision = self._context_tokens_revision
+        send_counts = {
+            user_id: count
+            for user_id, count in self._sends_since_inbound.items()
+            if count > 0
+        }
+        self._send_counts_dirty = False
         self.config["weixin_oc_token"] = self.token or ""
         self.config["weixin_oc_account_id"] = self.account_id or ""
         self.config["weixin_oc_sync_buf"] = self._sync_buf
         self.config["weixin_oc_base_url"] = self.base_url
         self.config["weixin_oc_context_tokens"] = normalized_context_tokens
+        self.config["weixin_oc_send_counts"] = send_counts
 
         for platform in astrbot_config.get("platform", []):
             if not isinstance(platform, dict):
@@ -601,12 +649,15 @@ class WeixinOCAdapter(Platform):
             platform["weixin_oc_sync_buf"] = self._sync_buf
             platform["weixin_oc_base_url"] = self.base_url
             platform["weixin_oc_context_tokens"] = normalized_context_tokens
+            platform["weixin_oc_send_counts"] = send_counts
             break
 
         self._sync_client_state()
         committed = await astrbot_config.save_config_async()
         if committed and context_tokens_revision == self._context_tokens_revision:
             self._context_tokens_dirty = False
+        if not committed:
+            self._send_counts_dirty = True
 
     def _is_login_session_valid(
         self, login_session: OpenClawLoginSession | None
@@ -907,6 +958,20 @@ class WeixinOCAdapter(Platform):
                 self.meta().id,
                 user_id,
             )
+            self._last_send_failure[user_id] = "weixin_context_token_missing"
+            return False
+        # ShuXin: stop before WeChat refuses; the user has to speak first.
+        sent_since_inbound = self._sends_since_inbound.get(user_id, 0)
+        if sent_since_inbound >= self._max_sends_per_inbound:
+            logger.warning(
+                "weixin_oc(%s): %d messages already sent to %s since their last message, "
+                "WeChat allows %d; skip send until they reply.",
+                self.meta().id,
+                sent_since_inbound,
+                user_id,
+                self._max_sends_per_inbound,
+            )
+            self._last_send_failure[user_id] = "weixin_reply_window_exhausted"
             return False
         payload = await self.client.request_json(
             "POST",
@@ -935,7 +1000,20 @@ class WeixinOCAdapter(Platform):
                 user_id,
                 self._format_api_error(payload),
             )
+            self._last_send_failure[user_id] = "weixin_send_rejected"
+            # ShuXin: ret=-2 is what WeChat returns once the allowance after the
+            # user's last message is used up (also after a restart lost the count).
+            if int(payload.get("ret") or 0) == -2:
+                self._sends_since_inbound[user_id] = max(
+                    sent_since_inbound, self._max_sends_per_inbound
+                )
+                self._send_counts_dirty = True
             return False
+        self._sends_since_inbound[user_id] = (
+            self._sends_since_inbound.get(user_id, 0) + 1
+        )
+        self._send_counts_dirty = True
+        self._send_successes[user_id] = self._send_successes.get(user_id, 0) + 1
         resolved_cache_components = (
             list(cache_components)
             if cache_components is not None
@@ -1530,6 +1608,9 @@ class WeixinOCAdapter(Platform):
                 self._context_tokens[from_user_id] = context_token
                 self._context_tokens_revision += 1
                 self._context_tokens_dirty = True
+            # ShuXin: every user message gives the bot a fresh send allowance.
+            if self._sends_since_inbound.pop(from_user_id, 0):
+                self._send_counts_dirty = True
 
         item_list = cast(list[dict[str, Any]], msg.get("item_list", []))
         reply_component = None
@@ -1619,7 +1700,7 @@ class WeixinOCAdapter(Platform):
             await asyncio.sleep(5)
             return
 
-        should_save_state = self._context_tokens_dirty
+        should_save_state = self._context_tokens_dirty or self._send_counts_dirty
         if data.get("get_updates_buf"):
             self._sync_buf = str(data.get("get_updates_buf"))
             should_save_state = True
@@ -1665,6 +1746,10 @@ class WeixinOCAdapter(Platform):
         pending_text = ""
         has_supported_segment = False
         failed_segments = 0
+        # ShuXin: remember how many sends had reached WeChat before this call, so a
+        # failure can be reported as definitely not sent when none got through.
+        successes_before = self._send_successes.get(target_user, 0)
+        self._last_send_failure.pop(target_user, None)
         for segment in message_chain.chain:
             if isinstance(segment, Plain):
                 pending_text += segment.text
@@ -1725,14 +1810,54 @@ class WeixinOCAdapter(Platform):
                 self.meta().id,
             )
         if failed_segments:
-            raise RuntimeError(
+            message = (
                 f"weixin_oc({self.meta().id}, target_user={target_user}) "
                 f"failed to send {failed_segments} message segment(s)"
             )
+            if self._send_successes.get(target_user, 0) == successes_before:
+                raise WeixinOCSendRejected(
+                    message,
+                    self._last_send_failure.get(target_user) or "weixin_send_failed",
+                )
+            raise RuntimeError(message)
         await super().send_by_session(session, message_chain)
+
+    def proactive_send_window_open(self, user_id: str) -> bool:
+        """ShuXin: tell the companion plugin whether a message to this user can go out now.
+
+        Args:
+            user_id: WeChat user id, the same value as the private session id.
+
+        Returns:
+            False when not logged in, when the user never wrote to the bot, or when
+            the allowance since the user's last message is used up.
+        """
+        if not self.token or not self._context_tokens.get(user_id):
+            return False
+        return self._sends_since_inbound.get(user_id, 0) < self._max_sends_per_inbound
+
+    def sends_left(self, user_id: str) -> int:
+        """ShuXin: how many more messages can go to this user before they write again.
+
+        Args:
+            user_id: WeChat user id, the same value as the private session id.
+
+        Returns:
+            0 when not logged in or the user never wrote to the bot; otherwise the
+            allowance left since the user's last message.
+        """
+        if not self.token or not self._context_tokens.get(user_id):
+            return 0
+        return max(
+            0, self._max_sends_per_inbound - self._sends_since_inbound.get(user_id, 0)
+        )
 
     def meta(self) -> PlatformMetadata:
         return self.metadata
+
+    def get_client(self) -> WeixinOCClient:
+        # 枢心试装改动：陪伴插件靠这个对象判断微信账号在不在线，原版没有提供。
+        return self.client
 
     def create_event(self, message: AstrBotMessage) -> WeixinOCMessageEvent:
         """Creates a Weixin OC message event.
@@ -1743,13 +1868,20 @@ class WeixinOCAdapter(Platform):
         Returns:
             Created Weixin OC message event.
         """
-        return WeixinOCMessageEvent(
+        event = WeixinOCMessageEvent(
             message_str=message.message_str,
             message_obj=message,
             platform_meta=self.meta(),
             session_id=message.session_id,
             platform=self,
         )
+        # 枢心试装改动：陪伴插件要求每条消息带着连接对象（event.bot）才肯接手，原版没有带。
+        event.bot = self.client
+        # 枢心试装改动：微信已经把语音转成了文字，放在 message_str 里。按陪伴插件认的格式带上，
+        # 不然插件记原话时看不到语音里说了什么，这些话就进不了每晚的记忆整理。
+        if message.message_str and any(isinstance(part, Record) for part in message.message):
+            event.set_extra("astrbot_stt_transcripts", [{"transcript": message.message_str}])
+        return event
 
     async def run(self) -> None:
         try:

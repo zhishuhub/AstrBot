@@ -42,6 +42,7 @@ async def test_save_account_state_uses_async_config_persistence(monkeypatch):
     adapter._context_tokens = {"user": "context-token"}
     adapter._context_tokens_dirty = True
     adapter._context_tokens_revision = 0
+    adapter._sends_since_inbound = {}
     adapter._sync_client_state = lambda: None
 
     await adapter._save_account_state()
@@ -83,6 +84,7 @@ async def test_save_account_state_keeps_dirty_flag_for_new_context_token(monkeyp
     adapter._context_tokens = {"user": "old-context-token"}
     adapter._context_tokens_dirty = True
     adapter._context_tokens_revision = 0
+    adapter._sends_since_inbound = {}
     adapter._sync_client_state = lambda: None
 
     save_task = asyncio.create_task(adapter._save_account_state())
@@ -138,6 +140,7 @@ async def test_save_account_state_keeps_dirty_flag_after_context_token_aba(
     adapter._context_tokens = {"user": "context-a"}
     adapter._context_tokens_dirty = True
     adapter._context_tokens_revision = 0
+    adapter._sends_since_inbound = {}
     adapter._sync_client_state = lambda: None
 
     save_task = asyncio.create_task(adapter._save_account_state())

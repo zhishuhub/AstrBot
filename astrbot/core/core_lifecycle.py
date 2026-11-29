@@ -298,7 +298,10 @@ class AstrBotCoreLifecycle:
         # 初始化关闭控制面板的事件
         self.dashboard_shutdown_event = asyncio.Event()
 
-        asyncio.create_task(update_llm_metadata())
+        # ShuXin: the managed app has no dashboard model browser, so skip fetching
+        # model metadata from models.dev on every start.
+        if os.environ.get("ZHISHU_MANAGED_AI") != "1":
+            asyncio.create_task(update_llm_metadata())
 
     def _load(self) -> None:
         """加载事件总线和任务并初始化."""

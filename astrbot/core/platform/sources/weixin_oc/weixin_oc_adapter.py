@@ -1075,7 +1075,10 @@ class WeixinOCAdapter(Platform):
             self.meta().id,
         )
         self.token = None
-        self.account_id = None
+        # ShuXin: keep account_id. It is the bot's public id, not a credential; plugins use it to tell
+        # "same WeChat account, logged out" from "a different account". Clearing it made the companion
+        # plugin refuse every turn (host_account_changed), including chats from ShuXin's desktop window
+        # while waiting for the user to scan again. A new QR login overwrites it.
         self._sync_buf = ""
         self._context_tokens = {}
         self._context_tokens_revision += 1
